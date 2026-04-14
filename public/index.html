@@ -255,6 +255,13 @@ body::before {
   z-index:6; pointer-events:none;
 }
 
+.cell.trail::before {
+  content:''; position:absolute;
+  width:40%; height:40%; border-radius:50%;
+  background:rgba(0,0,0,0.45);
+  z-index:3; pointer-events:none;
+}
+
 .piece-stack {
   width:78%; height:78%; position:relative;
   display:flex; justify-content:center; align-items:center;
@@ -522,6 +529,7 @@ var chainJumped = null;
 var pendingRemove = [];
 var winner = null;
 var animating = false;
+var trailSquares = {}; // "r,c" -> true for trail markers
 var setup = { red:{g:0,k:0,t:0}, black:{g:0,k:0,t:0} };
 
 var D4 = [[-1,0],[1,0],[0,-1],[0,1]];
@@ -628,6 +636,7 @@ socket.on('game-update', function(data) {
   cur = data.cur;
   setup = data.setup;
   winner = data.winner || null;
+  trailSquares = data.trail || {};
   sel = null; moves = [];
   chainPos = null; chainJumped = null;
   pendingRemove = []; mustCap = false;
@@ -643,7 +652,8 @@ socket.on('opponent-left', function() {
 function sendUpdate() {
   if (gameMode !== 'online') return;
   socket.emit('game-update', {
-    board: board, phase: phase, cur: cur, setup: setup, winner: winner
+    board: board, phase: phase, cur: cur, setup: setup, winner: winner,
+    trail: trailSquares
   });
 }
 
@@ -719,6 +729,7 @@ function render() {
       if (capSet[key]) cell.className += ' capture-target';
       else if (stackSet[key]) cell.className += ' stack-target';
       else if (moveSet[key]) cell.className += ' move-target';
+      if (trailSquares[key] && !p) cell.className += ' trail';
       (function(rr,cc) {
         cell.addEventListener('click', function() { clickCell(rr,cc); });
       })(r,c);
@@ -727,42 +738,9 @@ function render() {
   }
 }
 
-/* ═══ ANIMATION ═══ */
-function animateMove(fromR, fromC, toR, toC, callback) {
-  var dr = Math.sign(toR - fromR);
-  var dc = Math.sign(toC - fromC);
-  var steps = Math.max(Math.abs(toR - fromR), Math.abs(toC - fromC));
-  if (steps <= 1) { callback(); return; }
-
-  animating = true;
-  var piece = board[fromR][fromC];
-  var curR = fromR, curC = fromC;
-  var stepNum = 0;
-
-  function doStep() {
-    stepNum++;
-    var nextR = curR + dr;
-    var nextC = curC + dc;
-
-    board[curR][curC] = null;
-    board[nextR][nextC] = piece;
-    curR = nextR; curC = nextC;
-    render();
-
-    if (stepNum < steps) {
-      setTimeout(doStep, 200);
-    } else {
-      animating = false;
-      callback();
-    }
-  }
-
-  setTimeout(doStep, 200);
-}
-
 /* ═══ CLICK ROUTER ═══ */
 function clickCell(r,c) {
-  if (phase==='over' || animating) return;
+  if (phase==='over') return;
   if (!isMyTurn()) return;
   if (phase==='setup') setupClick(r,c);
   else if (phase==='play') playClick(r,c);
@@ -851,6 +829,7 @@ function beginTurn() {
   sel = null; moves = [];
   chainPos = null; chainJumped = null; pendingRemove = [];
   mustCap = false; animating = false;
+  trailSquares = {};
   render(); updateUI();
   if (gameMode==='bot' && cur==='black' && phase==='play') setTimeout(botPlay, 500);
 }
@@ -967,47 +946,42 @@ function findCaptures(r, c, piece, jumped) {
 }
 
 /* ═══ EXECUTE MOVE ═══ */
+function buildTrail(fromR, fromC, toR, toC) {
+  trailSquares = {};
+  var dr = Math.sign(toR - fromR);
+  var dc = Math.sign(toC - fromC);
+  var r = fromR, c = fromC;
+  while (r !== toR || c !== toC) {
+    trailSquares[r+','+c] = true;
+    r += dr; c += dc;
+  }
+  // Don't include the destination (piece is there)
+}
+
 function doMove(fromR, fromC, mv) {
   var piece = board[fromR][fromC];
   if (mv.type==='stack') {
+    trailSquares = {};
     board[mv.r][mv.c] = {color:cur, rank:'general', count:2};
     board[fromR][fromC] = null;
     sel = null; moves = [];
     endTurn(); return;
   }
 
+  // Build trail for any move that goes more than 1 square
   var dist = Math.max(Math.abs(mv.r-fromR), Math.abs(mv.c-fromC));
-  if (dist > 1 && mv.type !== 'capture') {
-    // Animate sliding for non-capture moves
-    sel = null; moves = [];
-    animateMove(fromR, fromC, mv.r, mv.c, function() {
-      endTurn();
-    });
-    return;
+  if (dist > 1) {
+    buildTrail(fromR, fromC, mv.r, mv.c);
+  } else {
+    trailSquares = {};
+    trailSquares[fromR+','+fromC] = true;
   }
 
-  if (dist > 1 && mv.type === 'capture') {
-    // Animate general capture approach
-    var capR = mv.capR, capC = mv.capC;
-    // The piece moves to the landing square — animate to one before captured piece, then jump
-    sel = null; moves = [];
-    var dr = Math.sign(mv.r - fromR);
-    var dc = Math.sign(mv.c - fromC);
-    // Animate to the square just before the captured piece
-    var preR = capR - dr, preC = capC - dc;
-    if (preR === fromR && preC === fromC) {
-      // Already adjacent, just do the capture
-      board[mv.r][mv.c] = piece;
-      board[fromR][fromC] = null;
-      afterCapture(mv, piece);
-      return;
-    }
-    animateMove(fromR, fromC, preR, preC, function() {
-      // Now jump over captured piece
-      board[mv.r][mv.c] = piece;
-      board[preR][preC] = null;
-      afterCapture(mv, piece);
-    });
+  if (mv.type === 'capture' && dist > 1) {
+    // General long-range capture: move directly to landing
+    board[mv.r][mv.c] = piece;
+    board[fromR][fromC] = null;
+    afterCapture(mv, piece);
     return;
   }
 
@@ -1177,7 +1151,7 @@ function doGameOver(w) {
 
 /* ═══ BOT AI ═══ */
 function botPlay() {
-  if (cur!=='black' || phase==='over' || animating) return;
+  if (cur!=='black' || phase==='over') return;
 
   if (phase==='chain') {
     if (moves.length>0) {
@@ -1713,25 +1687,28 @@ function setupTutStep5() {
 
 // Step 6: Capturing (interactive)
 var tutStep6Phase = 0;
+var tutStep6Captures = 0;
+var tutStep6Done = {};
 
 function setupTutStep6() {
   emptyTutBoard();
   tutStep6Phase = 0;
-  // Soldier captures: red soldier at (5,3), black soldier at (4,3), landing at (3,3)
-  tutBoard[5][3] = {color:'red',rank:'soldier',count:1};
-  tutBoard[4][3] = {color:'black',rank:'soldier',count:1};
-  // General captures: red general at (7,6), black soldier at (5,6), landing options beyond
-  tutBoard[7][6] = {color:'red',rank:'general',count:2};
-  tutBoard[5][6] = {color:'black',rank:'soldier',count:1};
-  // King captures: red king at (6,1), black soldier at (5,1) (orthogonal), black soldier at (5,0) (diagonal)
-  tutBoard[6][1] = {color:'red',rank:'king',count:3};
+  tutStep6Captures = 0;
+  tutStep6Done = {};
+  // Soldier captures: red soldier at (6,1), black soldier at (5,1), landing at (4,1)
+  tutBoard[6][1] = {color:'red',rank:'soldier',count:1};
   tutBoard[5][1] = {color:'black',rank:'soldier',count:1};
-  tutBoard[5][0] = {color:'black',rank:'soldier',count:1};
+  // General captures: red general at (7,7), black soldier at (5,7), landing options beyond
+  tutBoard[7][7] = {color:'red',rank:'general',count:2};
+  tutBoard[5][7] = {color:'black',rank:'soldier',count:1};
+  // King captures: red king at (6,4), black soldier at (5,3) (up-left diagonal), landing at (4,2)
+  tutBoard[6][4] = {color:'red',rank:'king',count:3};
+  tutBoard[5][3] = {color:'black',rank:'soldier',count:1};
 
   var arrows = [
-    {fr:5,fc:3,tr:3,tc:3},
-    {fr:7,fc:6,tr:4,tc:6},
-    {fr:6,fc:1,tr:4,tc:1}
+    {fr:6,fc:1,tr:4,tc:1},
+    {fr:7,fc:7,tr:4,tc:7},
+    {fr:6,fc:4,tr:4,tc:2}
   ];
   renderTutBoard(arrows, null, tutStep6Click);
 }
@@ -1742,7 +1719,7 @@ function tutStep6Click(r,c) {
 
   if (!tutSel) {
     if (!p || p.color!=='red') return;
-    // Find captures for this piece
+    if (tutStep6Done[r+','+c]) return;
     var caps = tutFindCaptures(r,c,p);
     if (caps.length===0) return;
     tutSel = {r:r,c:c};
@@ -1751,23 +1728,18 @@ function tutStep6Click(r,c) {
     return;
   }
 
-  // Check if valid target
   var hit = null;
   for (var i=0;i<tutMoves.length;i++) { if(tutMoves[i].r===r && tutMoves[i].c===c) { hit=tutMoves[i]; break; } }
   if (!hit) { tutSel=null; tutMoves=[]; setupTutStep6Refresh(); return; }
 
-  // Execute capture
   tutBoard[r][c] = tutBoard[tutSel.r][tutSel.c];
   tutBoard[tutSel.r][tutSel.c] = null;
   tutBoard[hit.capR][hit.capC] = null;
+  tutStep6Done[r+','+c] = true;
   tutSel = null; tutMoves = [];
+  tutStep6Captures++;
 
-  // Check if all black pieces are captured
-  var blackLeft = 0;
-  for (var rr=0;rr<9;rr++) for (var cc=0;cc<9;cc++) {
-    if (tutBoard[rr][cc] && tutBoard[rr][cc].color==='black') blackLeft++;
-  }
-  if (blackLeft === 0) {
+  if (tutStep6Captures >= 3) {
     tutCompleted = true;
     renderTutBoard();
     document.getElementById('tut-next-btn').disabled = false;
@@ -1778,11 +1750,10 @@ function tutStep6Click(r,c) {
 }
 
 function setupTutStep6Refresh() {
-  // Rebuild arrows for remaining captures
   var arrows = [];
   for (var r=0;r<9;r++) for (var c=0;c<9;c++) {
     var p = tutBoard[r][c];
-    if (p && p.color==='red') {
+    if (p && p.color==='red' && !tutStep6Done[r+','+c]) {
       var caps = tutFindCaptures(r,c,p);
       for (var i=0;i<caps.length;i++) {
         arrows.push({fr:r,fc:c,tr:caps[i].r,tc:caps[i].c});
